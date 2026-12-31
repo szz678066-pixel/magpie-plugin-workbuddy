@@ -3,10 +3,10 @@
   "version": "1.0.0",
   "description": "OpenCode provider plugins for WorkBuddy's plans: WorkBuddy (CodeBuddy, copilot.tencent.com) and WorkBuddy AI (www.workbuddy.ai)",
   "type": "module",
-  "main": "./opencode.mjs",
+  "main": "./chrome-entry.mjs",
   "exports": {
-    ".": "./opencode.mjs",
-    "./server": "./index.mjs"
+    ".": "./chrome-entry.mjs",
+    "./server": "./chrome-entry.mjs"
   },
   "files": [
     "index.mjs",
