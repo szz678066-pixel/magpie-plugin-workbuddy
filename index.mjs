@@ -5113,7 +5113,7 @@ async function meter(site, a, path, body = {}) {
   const code = Number.parseInt(env.code, 10) || 0
   // the status, the code and whether the token itself was refused go with
   // it, for usage's one renewal on a 401 (reissued) and check-in's outcomes
-  const said = { status: res.status, code }
+  const said = { status: res.status, code, retryAfter: res.headers.get("retry-after") || "" }
   if (!res.ok) said.invalidToken = invalidToken(res)
   const err = (message) => Object.assign(new Error(message), said)
   if (!res.ok) {
@@ -5160,12 +5160,34 @@ const CHECKIN_BLOCKED = /blocked for security/i
 // magpie asks a failed one again in 30 minutes, which a security refusal
 // must not be: it stands until the Beijing day turns, unless the user
 // presses Check in now.
+const nextBeijingMidnightIso = (now = Date.now()) =>
+  new Date(Math.floor((now + 8 * 3600_000) / 86_400_000 + 1) * 86_400_000 - 8 * 3600_000).toISOString()
+
+// Default `until` for a check-in answer magpie must not treat as done/claimed.
+// Short (~20 min) for ordinary transient failures: below magpie's own 30-min
+// failure retry, so heldUntil() leaves magpie's normal backoff untouched.
+const checkinUntilDefault = (outcome, now = Date.now()) =>
+  outcome === "failed" ? new Date(now + 20 * 60_000).toISOString() : nextBeijingMidnightIso(now)
+
+const retryAfterMs = (value, now = Date.now()) => {
+  if (value == null || value === "") return 0
+  const n = Number(value)
+  if (Number.isFinite(n) && n >= 0) return Math.round(n * 1000)
+  const t = Date.parse(value)
+  return Number.isFinite(t) ? Math.max(0, t - now) : 0
+}
+
 function checkinRefused(e, now = Date.now()) {
-  const out = { outcome: "failed", message: e.message }
-  if (!CHECKIN_BLOCKED.test(e.message)) return out
-  const day = 24 * 3600_000
-  const zone = 8 * 3600_000
-  return { ...out, until: (Math.floor((now + zone) / day) + 1) * day - zone }
+  const out = { outcome: "failed", message: e?.message ?? String(e), signIn: "kept" }
+  if (CHECKIN_BLOCKED.test(out.message)) return { ...out, until: nextBeijingMidnightIso(now) }
+  if (e?.status === 429) {
+    // Rate-limited check-in read/claim: honor Retry-After when given, never
+    // below 5 minutes, capped at 2 hours; never past the Beijing day turn.
+    const wait = Math.min(2 * 3600_000, Math.max(5 * 60_000, retryAfterMs(e?.retryAfter, now) || 15 * 60_000))
+    const dayEnd = Date.parse(nextBeijingMidnightIso(now))
+    return { ...out, message: `check-in rate limited: ${out.message}`, until: new Date(Math.min(dayEnd, now + wait)).toISOString() }
+  }
+  return { ...out, until: checkinUntilDefault("failed", now) }
 }
 
 // checkinOf claims the account's daily credits through the /v2 meter, on
@@ -5231,7 +5253,7 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
     if (vendorSaid(e)) return checkinRefused(e)
     throw e
   }
-  if (!status?.active) return { outcome: "inactive" }
+  if (!status?.active) return { outcome: "inactive", message: `${site.name}'s check-in is not active for this account right now`, until: nextBeijingMidnightIso(), signIn: "kept" }
   if (status.today_checked_in ?? status.todayCheckedIn) {
     // today_credit is what today actually gave, the built-in's word for a
     // day already in; daily_credit is the day's grant
@@ -5260,17 +5282,17 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
           const confirmed = await inflightDone()
           if (confirmed) return confirmed
         }
-        if (e?.code === 1002) return { outcome: "ineligible", message: e.message }
-        if (e?.code === 1003) return { outcome: "inactive", message: e.message }
+        if (e?.code === 1002) return { outcome: "ineligible", message: e.message, until: nextBeijingMidnightIso(), signIn: "kept" }
+        if (e?.code === 1003) return { outcome: "inactive", message: e.message, until: nextBeijingMidnightIso(), signIn: "kept" }
         if (e?.status === 401) {
           try {
             await accountCredits(site, a)
           } catch {
             throw e
           }
-          return { outcome: "ineligible", message: `${site.name}'s check-in takes ${site.name}'s own app` }
+          return { outcome: "ineligible", message: `${site.name}'s check-in takes ${site.name}'s own app`, until: nextBeijingMidnightIso(), signIn: "kept" }
         }
-        if (e?.unreadable) return { outcome: "failed", message: `check-in: ${e.message}` }
+        if (e?.unreadable) return { outcome: "failed", message: `check-in: ${e.message}`, until: checkinUntilDefault("failed"), signIn: "kept" }
         const transient = (e?.status >= 500 || e?.code === 10000) && !CHECKIN_BLOCKED.test(e.message)
         if (transient && attempt < waits.length) {
           await new Promise((r) => setTimeout(r, waits[attempt]))
@@ -8394,22 +8416,26 @@ function makePlugin(site) {
       async checkin(getAuth) {
         const auth = await getAuth()
         // an API key reads no credits (see usage), so it has no day to claim
-        if (auth?.type === "api") return { outcome: "ineligible", message: "check-in needs a signed-in account, not an API key" }
-        if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { outcome: "failed", message: "not signed in" }
+        if (auth?.type === "api") return { outcome: "ineligible", message: "check-in needs a signed-in account, not an API key", until: nextBeijingMidnightIso(), signIn: "kept" }
+        if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { outcome: "failed", message: "not signed in", until: checkinUntilDefault("failed"), signIn: "kept" }
         // WorkBuddy said this sign-in is gone: no check-in request until it
         // is signed in again. A renewal whose save failed is read first: its
         // live tokens stand, not the spent stored ones it replaced.
         const seen = withUnsaved(site, client, auth)
         const known = refusedSignIn(site, seen)
-        if (known) return { outcome: "ineligible", message: refusedText(site, seen, known) }
+        if (known) return { outcome: "ineligible", message: refusedText(site, seen, known), until: nextBeijingMidnightIso(), signIn: "expired" }
         let a
         try {
           a = await current(site, client, auth, getAuth)
         } catch (e) {
-          if (e?.signIn === "expired") return { outcome: "ineligible", message: refusedText(site, auth, e?.why ?? e?.message ?? String(e)) }
+          if (e?.signIn === "expired") return { outcome: "ineligible", message: refusedText(site, auth, e?.why ?? e?.message ?? String(e)), until: nextBeijingMidnightIso(), signIn: "expired" }
           throw e
         }
-        const got = await checkinOf(site, a, { waits: [2000, 4000] })
+        let got = await checkinOf(site, a, { waits: [2000, 4000] })
+        if (got.outcome !== "done" && got.outcome !== "claimed") {
+          if (!got.until) got = { ...got, until: checkinUntilDefault(got.outcome) }
+          if (got.signIn === undefined) got = { ...got, signIn: "kept" }
+        }
         if (got.outcome === "claimed" || got.outcome === "done") {
           answered(site, a, "a check-in")
           relist(a) // its credits are a package of their own
@@ -8766,7 +8792,7 @@ function makePlugin(site) {
               dropOffline(offline, site.id, model)
             }
             // renewed here: a mark the account had comes off
-            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "")
+            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "", model ?? "")
             // kept as the account it went as, after any renewal
             const keptFor = extraConv ? extraScope(site, a, model, extraConv) : ""
             const relayed = async () => {
@@ -9188,7 +9214,14 @@ function requestIdOf(v, at) {
 // signedOut's. elseHint (messagesHint) is added to any other failure, which
 // then goes as the client's own mistake (400), as it is: a 500 it was
 // answered isn't the account's.
-async function explained(res, elseHint = "") {
+// A 429 frequency refusal WorkBuddy's client says to switch models on ("usage
+// exceeds frequency limit … reset at …", "超出频率限制"): the limit is the
+// model's, not the account's. Naming the model in the 429's message makes
+// magpie's modelNamed() rest this model alone (restID) until the upstream's
+// own reset/Retry-After, leaving sibling models (e.g. kimi-k3.2-flash) served.
+const MODEL_FREQ_LIMIT = /usage exceeds (?:the )?frequency limit|超出频率限制|frequency limit.*reset at/i
+
+async function explained(res, elseHint = "", reqModel = "") {
   const text = await res.text()
   const again = (b) => {
     const headers = new Headers(res.headers)
@@ -9201,6 +9234,27 @@ async function explained(res, elseHint = "") {
   try {
     v = JSON.parse(text)
   } catch {}
+  if (res.status === 429 && MODEL_FREQ_LIMIT.test(text)) {
+    const headers = new Headers(res.headers)
+    headers.set("X-Magpie-Sign-In", "kept")
+    const cleanModel = typeof reqModel === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(reqModel) ? reqModel : ""
+    const tag = cleanModel ? ` (model: ${cleanModel})` : ""
+    let body = text
+    try {
+      const j = JSON.parse(text)
+      if (j && typeof j === "object" && tag && !text.includes(cleanModel)) {
+        if (j.error && typeof j.error === "object") {
+          j.error.message = `${j.error.message ?? "usage exceeds frequency limit"}${tag}`
+        } else if (typeof j.msg === "string") {
+          j.msg = `${j.msg}${tag}`
+        } else {
+          j.message = `${j.message ?? "usage exceeds frequency limit"}${tag}`
+        }
+        body = JSON.stringify(j)
+      }
+    } catch {}
+    return new Response(body, { status: 429, statusText: res.statusText, headers })
+  }
   const at = v?.error && typeof v.error === "object" ? v.error : v && typeof v === "object" ? v : null
   // the Messages route words its code two more ways (seen 2026-10-24):
   // {"error": {"code": "400001", "internal_code": "11159", …}}, and

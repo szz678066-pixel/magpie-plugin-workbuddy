@@ -41,6 +41,23 @@ export function growthEligible(site, a) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+// Cross-run protection (in-process, per account): a risk stop or HTTP 429
+// parks growth for that account until `until`; otherwise at most one scan per
+// account per minIntervalMs so repeated manual "Check in now" presses cannot
+// hammer the growth endpoints every few seconds.
+const MIN_SCAN_INTERVAL_MS = 30 * 60 * 1000
+const riskHoldUntil = new Map() // acctKey -> epoch ms
+const lastScanAt = new Map() // acctKey -> epoch ms
+
+const acctKey = (a) => String(a?.uid || a?.accountId || a?.domain || a?.access?.slice(-16) || "default")
+const nextDay20IsoMs = (now = Date.now()) =>
+  Math.floor((now + 8 * 3600_000) / 86_400_000 + 1) * 86_400_000 - 8 * 3600_000 + 20 * 60_000
+
+export function resetGrowthProtection() {
+  riskHoldUntil.clear()
+  lastScanAt.clear()
+}
+
 // Global concurrency = 1: serialize every runGrowthCenter call on a single tail.
 let tail = Promise.resolve()
 function serialize(fn) {
@@ -55,6 +72,7 @@ const riskHit = (status, env, rawText) => {
   const text = `${env?.msg || ""} ${env?.message || ""} ${env?.error?.message || ""}`
   if (/\b11140\b|\b11128\b|11-128/.test(text)) return (text.match(/11140|11128|11-128/) || [])[0] || "11-128"
   if (status >= 400 && /\b11140\b|\b11128\b|11-128/.test(String(rawText || ""))) return "risk"
+  if (status === 429) return "429"
   return 0
 }
 
@@ -64,6 +82,17 @@ export async function runGrowthCenter({ site, a, fetchImpl } = {}) {
 
 async function runGrowthInner({ site, a, fetchImpl } = {}) {
   if (!growthEligible(site, a)) return { summary: "", credit: 0, skipped: true }
+  const key = acctKey(a)
+  const now0 = Date.now()
+  const heldUntil = riskHoldUntil.get(key) || 0
+  if (heldUntil > now0) {
+    return { summary: `成长中心冷却中（至 ${new Date(heldUntil).toISOString().slice(11, 16)} UTC）`, credit: 0, skipped: true, until: new Date(heldUntil).toISOString() }
+  }
+  const minInterval = process.env.WB_GROWTH_MIN_INTERVAL_MS !== undefined ? Math.max(0, Number(process.env.WB_GROWTH_MIN_INTERVAL_MS)) : MIN_SCAN_INTERVAL_MS
+  if (minInterval > 0 && now0 - (lastScanAt.get(key) || 0) < minInterval) {
+    return { summary: "", credit: 0, skipped: true }
+  }
+  lastScanAt.set(key, now0)
   const doFetch = fetchImpl || globalThis.fetch
   const base = site.endpoint.replace(/\/$/, "")
   const started = Date.now()
@@ -101,7 +130,12 @@ async function runGrowthInner({ site, a, fetchImpl } = {}) {
     let env = null
     try { env = raw ? JSON.parse(raw) : {} } catch {}
     const code = env?.code !== undefined && env?.code !== null ? Number(env.code) : 0
-    if (riskHit(res.status, env, raw)) throw new RiskStop(riskHit(res.status, env, raw))
+    const rh = riskHit(res.status, env, raw)
+    if (rh) {
+      const until = rh === 11140 ? nextDay20IsoMs() : Math.min(nextDay20IsoMs(), Date.now() + 60 * 60_000)
+      if (until > (riskHoldUntil.get(key) || 0)) riskHoldUntil.set(key, until)
+      throw new RiskStop(rh)
+    }
     const ok = res.ok && !code && env?.success !== false
     return { status: res.status, ok, code, env, data: env?.data, raw }
   }
@@ -229,6 +263,8 @@ async function runGrowthInner({ site, a, fetchImpl } = {}) {
           if (cl.ok || /already|已领取/i.test(cl.raw)) {
             addCredit(cl.data?.credit_num ?? cl.data?.credit ?? amount)
             notes.push(`${label}+${amount}`)
+          } else if (!cl.ok && cl.status === 429) {
+            throw new RiskStop("429")
           }
         }
       } catch (e) {
