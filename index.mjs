@@ -2445,7 +2445,16 @@ function systemAsUserOn(b) {
   const lead = []
   for (; i < msgs.length && msgs[i]?.role === "system"; i++) lead.push(textOf(msgs[i].content))
   const said = lead.join("\n\n").trim()
-  const rest = msgs.slice(i).map((m) => (m?.role === "system" ? { ...m, role: "user" } : m))
+  const rest = msgs.slice(i).map((m) => (m?.role === "system"
+    ? { ...m, role: "user", content: "<system-reminder>\n" + textOf(m.content) + "\n</system-reminder>", __wbSysReminder: true }
+    : m))
+  for (let k = 0; k < rest.length; k++) {
+    if (rest[k]?.__wbSysReminder) {
+      const tail = k === rest.length - 1 ? "\n请遵循以上系统提醒，继续回应用户最近的请求（不要只回复这条提醒）。" : ""
+      const { __wbSysReminder, ...cleanM } = rest[k]
+      rest[k] = { ...cleanM, content: cleanM.content + tail }
+    }
+  }
   const moved = said && said !== DEFAULT_SYSTEM
   if (!moved && rest.every((m, k) => m === msgs[i + k])) return false
   if (moved) {
