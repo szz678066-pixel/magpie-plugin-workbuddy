@@ -6724,23 +6724,40 @@ function pinning() {
 // plan's "500 / 500" alone on one account and the extra credits on
 // another, and an account at 90% of its plan's credits was kept for last
 // with its extra ones untouched (ferock on Discord, 0.2.22).
+const fmtCredits = (n) => (Number.isFinite(n) ? n.toLocaleString("zh-CN", { maximumFractionDigits: 2 }) : String(n))
+const planLabelOf = (plan, sum) => {
+  if (typeof plan === "string" && plan.trim() && !/^free(\s*plan)?$/i.test(plan.trim())) {
+    const t = plan.trim()
+    if (t === "Pro") return "专业版"
+    if (/enterprise/i.test(t)) return "企业版"
+    return t
+  }
+  return sum?.IsPaidUser ? "专业版" : "免费版"
+}
+
 function usageOf(sum, plan, site) {
-  const out = { plan: plan || (sum?.IsPaidUser ? "Pro" : "Free plan"), windows: [] }
+  const out = { plan: planLabelOf(plan, sum), windows: [] }
   const { plan: mine, extra, left, bags } = kindsOf(sum, site)
   if (mine.total > 0 && extra.total > 0) {
-    const credits = creditWindow("Credits", mine), more = creditWindow("Extra credits", extra)
+    const credits = creditWindow("基础额度", mine), more = creditWindow("活动赠送额度", extra)
     out.windows.push(credits, more, totalOf(credits, more))
   } else {
     const total = mine.total + extra.total, used = mine.used + extra.used
-    if (total > 0) out.windows.push(creditWindow("Credits", { used, total }))
+    if (total > 0) out.windows.push(creditWindow("基础额度", { used, total }))
   }
   const total = mine.total + extra.total
-  if (bags > 0 && (total === 0 || left > 0)) out.windows.push({ name: "Prepaid credits", balance: left, display: `${compact(left)} credits`, unit: "credits" })
+  if (bags > 0 && (total === 0 || left > 0)) out.windows.push({ name: "预付费额度", balance: left, display: `剩余 ${fmtCredits(left)}`, unit: "额度" })
+  if (mine.total + extra.total > 0) {
+    const baseLeft = Math.max(0, mine.total - mine.used), extraLeft = Math.max(0, extra.total - extra.used)
+    out.balance = extra.total > 0
+      ? `剩余额度 ${fmtCredits(baseLeft + extraLeft)}（基础额度 ${fmtCredits(baseLeft)} · 活动赠送 ${fmtCredits(extraLeft)}）`
+      : `剩余基础额度 ${fmtCredits(baseLeft)}`
+  }
   return out
 }
 
-// creditWindow is a window of credits used of a total.
-const creditWindow = (name, { used, total }) => ({ name, used: (100 * used) / total, display: `${compact(used)} / ${compact(total)}`, amount: used, limit: total, unit: "credits" })
+// creditWindow is a window of credits used of a total (display states 已用 / 总额 so remaining is unambiguous).
+const creditWindow = (name, { used, total }) => ({ name, used: (100 * used) / total, display: `已用 ${fmtCredits(used)} / 共 ${fmtCredits(total)}（剩余 ${fmtCredits(Math.max(0, total - used))}）`, amount: used, limit: total, unit: "额度" })
 
 // totalOf is the account's whole credits, the plan's and the extra ones,
 // as the window that stops it, and sets the two aside (see usageOf). It
@@ -6759,7 +6776,7 @@ const creditWindow = (name, { used, total }) => ({ name, used: (100 * used) / to
 // all that is left as lost at the reset, as before.
 function totalOf(plan, extra, lasting = 0) {
   plan.aside = extra.aside = true
-  const w = creditWindow("Total credits", { used: plan.amount + extra.amount, total: plan.limit + extra.limit })
+  const w = creditWindow("额度合计", { used: plan.amount + extra.amount, total: plan.limit + extra.limit })
   if (plan.resetsAt) w.resetsAt = plan.resetsAt
   if (plan.span) w.span = plan.span
   const at = (x) => (x.runsOutAt ? Date.parse(x.runsOutAt) : 0)
@@ -6837,7 +6854,7 @@ function enterpriseUsageOf(u) {
   const limit = capacity(u?.limitNum)
   if (!(limit > 0)) return null
   const used = capacity(u?.credit)
-  const w = { name: "Credits", used: (100 * used) / limit, display: `${compact(used)} / ${compact(limit)}`, amount: used, limit, unit: "credits" }
+  const w = { name: "基础额度", used: (100 * used) / limit, display: `已用 ${fmtCredits(used)} / 共 ${fmtCredits(limit)}（剩余 ${fmtCredits(Math.max(0, limit - used))}）`, amount: used, limit, unit: "额度" }
   const at = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v.trim()) ? Date.parse(v.trim().replace(" ", "T") + "+08:00") : 0)
   const reset = at(u?.cycleResetTime), start = at(u?.cycleStartTime)
   if (reset > 0) w.resetsAt = new Date(reset).toISOString()
@@ -7090,6 +7107,8 @@ function configModels(site) {
     // from provider: { npm, api }, not api
     ...(nativeOf(site, id) ? { provider: { npm: NPM_MESSAGES, api: apiMessages(site) } } : {}),
     ...(efforts ? { reasoning: true, variants: variants(efforts) } : {}),
+    // Carry the vendor's published static credits multiplier when known (0 = free).
+    ...staticRateOf(site, id),
   }]))
 }
 
@@ -7136,6 +7155,18 @@ function creditsOf(c) {
   const s = String(c).trim().toLowerCase().replace(/\s+credits?$/, "").replace(/^x/, "")
   const n = Number(s)
   return s !== "" && Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
+// Static rates read from the live `/v3/config` response (never guessed):
+// cached at runtime from upstream listings so fallback models carry real rates too.
+const lastKnownRates = new Map()
+function staticRateOf(site, id) {
+  const byId = lastKnownRates.get(site?.id)
+  if (byId && byId.has(id)) {
+    const { free, rate, rateWas } = byId.get(id)
+    return { free: !!free, rate: rate ?? 0, ...(rateWas ? { rateWas } : {}) }
+  }
+  return {}
 }
 
 // freeCredits says whether a model's credits are none: "x0.00", "0" or 0.
@@ -7321,6 +7352,8 @@ async function liveModels(site, a) {
       m.output = d.maxOutputTokens
       m.images = d.supportsImages === true && !textOnly(site, id)
       Object.assign(m, priceOf(d, cfg.modelPromotions, now))
+      if (!lastKnownRates.has(site.id)) lastKnownRates.set(site.id, new Map())
+      lastKnownRates.get(site.id).set(id, { free: !!m.free, rate: m.rate ?? 0, ...(m.rateWas ? { rateWas: m.rateWas } : {}) })
       const es = effortsOf(d, site, id)
       if (es.length) {
         const canOff = d.reasoning?.canDisableThinking
@@ -8885,11 +8918,11 @@ function makePlugin(site) {
           // the card of an enterprise account, ent its credits
           const enterpriseCard = async (ent) => {
             await spareFree(site, a, [ent], () => usageList(a, timed))
-            return { plan: auth.plan || "Enterprise", windows: [ent], signIn: said }
+            return { plan: "企业版", windows: [ent], signIn: said }
           }
           // no summary: the enterprise meter's word, null for no limit of the
           // account's own
-          if ("ent" in read) return read.ent ? await enterpriseCard(read.ent) : { plan: auth.plan || "Enterprise", windows: [], signIn: said }
+          if ("ent" in read) return read.ent ? await enterpriseCard(read.ent) : { plan: "企业版", windows: [], signIn: said }
           const { sum } = read
           const pack = packOf(a, sum)
           const out = usageOf(sum, auth.plan, site)
@@ -8912,8 +8945,8 @@ function makePlugin(site) {
           // the soonest credits to lapse, of any package, stay on the window
           // that stops the account, as routing reads none set aside, and
           // the window set aside says its own.
-          const credits = out.windows.find((w) => w.name === "Credits")
-          const extra = out.windows.find((w) => w.name === "Extra credits")
+          const credits = out.windows.find((w) => w.name === "基础额度")
+          const extra = out.windows.find((w) => w.name === "活动赠送额度")
           if (credits) {
             try {
               const { packages, kept } = await cardPackages(a, pack, sum, timed)
@@ -8929,7 +8962,7 @@ function makePlugin(site) {
                 Object.assign(extra, lapse(extra, (code) => !ofPlan(code), site))
                 // how many of the extra ones outlast the plan's reset (#1731)
                 const lasting = outlastsOf(sum, packages, Date.parse(credits.resetsAt ?? ""), (code) => !ofPlan(code), site)
-                out.windows.splice(out.windows.findIndex((w) => w.name === "Total credits"), 1, totalOf(credits, extra, lasting))
+                out.windows.splice(out.windows.findIndex((w) => w.name === "额度合计"), 1, totalOf(credits, extra, lasting))
               } else {
                 // the summary of the plan's credits alone: the extra ones
                 // only the detail lists have (listedExtra) are their window,
@@ -8942,12 +8975,20 @@ function makePlugin(site) {
                 Object.assign(credits, lapse(credits, () => true, more ? null : site))
                 if (more) {
                   const { runsOutAt, runsOut, ...counts } = more
-                  const w = { ...creditWindow("Extra credits", counts), ...(runsOutAt ? { runsOutAt, runsOut } : {}) }
+                  const w = { ...creditWindow("活动赠送额度", counts), ...(runsOutAt ? { runsOutAt, runsOut } : {}) }
                   const lasting = outlastsOf(sum, packages, Date.parse(credits.resetsAt ?? ""), (code) => !ofPlan(code), site)
                   out.windows.splice(out.windows.indexOf(credits) + 1, 0, w, totalOf(credits, w, lasting))
                 }
               }
             } catch {}
+            const whole = out.windows.find((w) => w.name === "额度合计")
+            if (whole && whole.limit != null) {
+              const baseLeft = Math.max(0, (credits.limit ?? 0) - (credits.amount ?? 0))
+              const extraLeft = Math.max(0, (extra?.limit ?? 0) - (extra?.amount ?? 0))
+              out.balance = extra
+                ? `剩余额度 ${fmtCredits(baseLeft + extraLeft)}（基础额度 ${fmtCredits(baseLeft)} · 活动赠送 ${fmtCredits(extraLeft)}）`
+                : `剩余基础额度 ${fmtCredits(baseLeft)}`
+            }
           }
           const known = await spareFree(site, a, out.windows, () => usageList(a, timed))
           // each measured model's own window, which the credit meter above
@@ -8973,6 +9014,16 @@ function makePlugin(site) {
               if (w) out.windows.push(w)
             }
           }
+          // Never emit a window with an empty display: give free-model token
+          // windows a real Chinese token count from the ledger (or skip the
+          // row when no count exists) and drop count-less refusal placeholders.
+          out.windows = out.windows.map((w) => {
+            if (!/tokens\b/i.test(w.name || "")) return w
+            const cleanName = String(w.name).replace(/\s*\(est\.\)/i, "")
+            const usedText = Number.isFinite(w.amount) ? `${w.amount.toLocaleString("zh-CN")} tokens` : ""
+            if (!usedText) return null
+            return { ...w, name: cleanName, display: w.refused || w.used >= 100 ? `已触发限流（窗口内已用 ${usedText}）` : `窗口内已用 ${usedText}` }
+          }).filter((w) => w !== null && typeof w.display === "string" && w.display.trim() !== "")
           return { ...out, signIn: said }
         } catch (e) {
           relist(a) // back from a failure, all of it is read
