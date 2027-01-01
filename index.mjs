@@ -1280,7 +1280,7 @@ const SDK_ARCH = { x64: "x64", arm64: "arm64", arm: "arm", ia32: "x32", x32: "x3
 // enterprise's own model, or CUSTOM_LOCAL_MODEL_PREFIX "custom-local:").
 const customModel = (model) => typeof model === "string" && /^custom(-local)?:/.test(model)
 
-function chatHeaders(site, headers, model) {
+function chatHeaders(site, headers, model, opts = {}) {
   if (customModel(model)) {
     headers.delete("X-Private-Data")
     headers.delete("X-Agent-Intent")
@@ -1288,8 +1288,9 @@ function chatHeaders(site, headers, model) {
   headers.set("X-Agent-Type", "main")
   if (site.runtime) headers.set("X-Agent-Runtime", site.runtime)
   else headers.delete("X-Agent-Runtime")
-  headers.set("Accept", "application/json")
-  headers.set("X-Stainless-Retry-Count", "0")
+  headers.set("Accept", opts.stream === false ? "application/json" : "text/event-stream")
+  const retryCount = Math.max(0, Number(opts.retryCount ?? 0) || 0)
+  headers.set("X-Stainless-Retry-Count", String(retryCount))
   headers.set("X-Stainless-Timeout", "1200")
   headers.set("X-Stainless-Lang", "js")
   headers.set("X-Stainless-Package-Version", OPENAI_SDK)
@@ -4145,15 +4146,68 @@ function withoutExtraFields(body) {
 // whole 8k thought. So the buffer also flushes on a clock (FLUSH_MS), which
 // keeps other clients live and still turns 2,263 parts into a few dozen.
 const MERGE_CHARS = 8192
-const FLUSH_MS = 300
+const FLUSH_MS = 50
 
 // WorkBuddy sends the null and empty forms of every field it is not using
 // (content: "", tool_calls: [], refusal: "", function_call: null), so a key
 // counts as carrying something only when it holds a value.
 const filled = (v) => v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && !v.length) && !(typeof v === "object" && !Object.keys(v).length)
+// A usage object only counts as carrying usage when at least one token count is non-zero.
+const usageFilled = (u) => !!u && typeof u === "object" && (Number(u.prompt_tokens ?? u.input_tokens ?? 0) > 0 || Number(u.completion_tokens ?? u.output_tokens ?? 0) > 0)
 
-function coalesced(res, flushMs = FLUSH_MS, tap = null) {
-  if (!res.body || !/event-stream/i.test(res.headers.get("content-type") ?? "")) return res
+function estTokens(text) {
+  const s = String(text ?? "")
+  let n = 0
+  for (const ch of s) n += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.25
+  return Math.max(1, Math.ceil(n))
+}
+
+function chatPromptText(chat) {
+  const parts = []
+  for (const m of Array.isArray(chat?.messages) ? chat.messages : []) {
+    if (!m || typeof m !== "object") continue
+    const c = m.content
+    if (typeof c === "string") parts.push(c)
+    else if (Array.isArray(c)) for (const part of c) {
+      if (typeof part === "string") parts.push(part)
+      else if (part && typeof part.text === "string") parts.push(part.text)
+    }
+    if (Array.isArray(m.tool_calls)) parts.push(JSON.stringify(m.tool_calls))
+  }
+  return parts.join("\n")
+}
+
+function nonZeroWbUsage(u, promptEstimate, outputChars = 0) {
+  const base = u && typeof u === "object" ? { ...u } : {}
+  const p = Number(base.prompt_tokens ?? base.input_tokens ?? 0) || 0
+  const c = Number(base.completion_tokens ?? base.output_tokens ?? 0) || 0
+  const prompt_tokens = p > 0 ? p : Math.max(1, Number(promptEstimate) || 1)
+  const completion_tokens = c > 0 ? c : Math.max(1, estTokens("x".repeat(Math.max(1, outputChars))))
+  return { ...base, prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens }
+}
+
+async function ensureJsonUsageNonZero(res, promptEstimate) {
+  if (!res || !res.ok || res.bodyUsed) return res
+  const ct = String(res.headers.get("content-type") || "")
+  if (!/json/i.test(ct) || /event-stream/i.test(ct)) return res
+  try {
+    const text = await res.text()
+    const v = JSON.parse(text)
+    if (!v || typeof v !== "object" || Array.isArray(v)) return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
+    const outChars = (v.choices || []).reduce((s, c) => s + String(c?.message?.content ?? "").length, 0)
+    v.usage = nonZeroWbUsage(v.usage, promptEstimate, outChars)
+    const headers = new Headers(res.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding")
+    return new Response(JSON.stringify(v), { status: res.status, statusText: res.statusText, headers })
+  } catch { return res }
+}
+
+function coalesced(res, flushMs = FLUSH_MS, tap = null, promptEstimate = 0) {
+  if (!res.body || !/event-stream/i.test(res.headers.get("content-type") ?? "")) {
+    void promptEstimate
+    return res
+  }
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -4167,6 +4221,51 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
   let ctl = null
   let timer = null
   let sentUsage = null
+  let lastRealPrompt = 0
+  let lastRealCompletion = 0
+  let outputChars = 0
+  let emittedRealPrompt = false
+  let lastEventHadUsage = false
+
+  const fixChunkUsage = (v) => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return v
+    if (v.usage && typeof v.usage === "object") {
+      const p = Number(v.usage.prompt_tokens ?? v.usage.input_tokens ?? 0) || 0
+      if (p > 0) lastRealPrompt = p
+      const c = Number(v.usage.completion_tokens ?? v.usage.output_tokens ?? 0) || 0
+      if (c > 0) lastRealCompletion = c
+      v.usage = nonZeroWbUsage({ ...v.usage, prompt_tokens: lastRealPrompt || p, completion_tokens: lastRealCompletion || c }, promptEstimate, outputChars)
+      if (promptEstimate && v.usage.prompt_tokens === 0) v.usage = nonZeroWbUsage(v.usage, promptEstimate, outputChars)
+      return v
+    }
+    return v
+  }
+  // Track outgoing SSE data frames so usage always carries a non-zero prompt_tokens.
+  const pushOut = (evStr) => {
+    const m = /^data:\s?(.*)$/m.exec(evStr)
+    if (!m) { queue.push(evStr); return }
+    if (m[1] === "[DONE]") {
+      if (!emittedRealPrompt || !lastEventHadUsage) {
+        const u = nonZeroWbUsage(null, lastRealPrompt || promptEstimate || 1, outputChars)
+        u.completion_tokens = lastRealCompletion > 0 ? lastRealCompletion : u.completion_tokens
+        u.total_tokens = u.prompt_tokens + u.completion_tokens
+        queue.push("data: " + JSON.stringify({ object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), choices: [], usage: u }))
+      }
+      queue.push(evStr)
+      return
+    }
+    let j
+    try { j = JSON.parse(m[1]) } catch { queue.push(evStr); return }
+    lastEventHadUsage = false
+    if (j && typeof j === "object" && j.usage && typeof j.usage === "object") {
+      fixChunkUsage(j)
+      lastEventHadUsage = true
+      if (Number(j.usage.prompt_tokens) > 0) emittedRealPrompt = true
+      queue.push("data: " + JSON.stringify(j))
+      return
+    }
+    queue.push(evStr)
+  }
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -4195,16 +4294,17 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
       c.delta = delta
       c.finish_reason = null
     }
-    const hadUsage = filled(v.usage)
+    const hadUsage = usageFilled(v.usage)
     if (hadUsage) sentUsage = v.usage
-    queue.push("data: " + JSON.stringify(v))
+    else delete v.usage
+    pushOut("data: " + JSON.stringify(v))
     held = null
     buf = ""
     return hadUsage
   }
   // A repeated usage is the one already written with the block; a different
   // one is newer and must reach the client.
-  const sameUsage = (usage) => filled(usage) && sentUsage !== null && JSON.stringify(usage) === JSON.stringify(sentUsage)
+  const sameUsage = (usage) => usageFilled(usage) && sentUsage !== null && JSON.stringify(usage) === JSON.stringify(sentUsage)
   const arm = () => {
     if (timer !== null || !held) return
     timer = setTimeout(() => {
@@ -4222,7 +4322,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
     }
     if (m[1] === "[DONE]") {
       flush()
-      queue.push(ev)
+      pushOut(ev)
       return
     }
     let v
@@ -4236,11 +4336,17 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
     // what the chunk says, as WorkBuddy sent it (extraTap), before
     // anything below takes it apart
     tap?.chunk(v)
+    for (const ch of Array.isArray(v?.choices) ? v.choices : []) {
+      const dc = ch?.delta?.content ?? ch?.message?.content
+      if (typeof dc === "string") outputChars += dc.length
+      const rc = ch?.delta?.reasoning_content ?? ch?.delta?.reasoning ?? ch?.message?.reasoning_content
+      if (typeof rc === "string") outputChars += rc.length
+    }
     // Only a single choice is coalesced; anything else goes through whole
     // rather than being rebuilt from choice 0.
     if (!Array.isArray(v?.choices) || v.choices.length !== 1) {
       flush()
-      queue.push(ev)
+      pushOut(ev)
       return
     }
     const c = v.choices[0]
@@ -4259,7 +4365,14 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
       if (!held) held = v
       // usage rides on whichever chunk the provider puts it on, which is not
       // necessarily the one that opened the block
-      if (filled(v.usage)) held.usage = v.usage
+      if (usageFilled(v.usage)) {
+        const p = Number(v.usage.prompt_tokens ?? v.usage.input_tokens ?? 0) || 0
+        const c = Number(v.usage.completion_tokens ?? v.usage.output_tokens ?? 0) || 0
+        if (p > 0 || !usageFilled(held.usage)) {
+          const prevPrompt = Number(held.usage?.prompt_tokens) || 0
+          held.usage = { ...v.usage, prompt_tokens: p || prevPrompt }
+        }
+      }
       buf += reason
       // Anything else in the delta ends the block and goes out after the
       // reasoning, once. WorkBuddy sends finish_reason: "" on every delta,
@@ -4276,7 +4389,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
         w.choices[0].delta = {}
         for (const k of restKeys) w.choices[0].delta[k] = rest[k]
         if (sameUsage(w.usage)) delete w.usage
-        queue.push("data: " + JSON.stringify(w))
+        pushOut("data: " + JSON.stringify(w))
         return
       }
       if (buf.length >= MERGE_CHARS) flush()
@@ -4294,10 +4407,10 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
       if (!keptKeys.length && !w.choices[0].finish_reason && w.usage === undefined) return
       w.choices[0].delta = {}
       for (const k of keptKeys) w.choices[0].delta[k] = kept[k]
-      queue.push("data: " + JSON.stringify(w))
+      pushOut("data: " + JSON.stringify(w))
       return
     }
-    queue.push(ev)
+    pushOut(ev)
   }
 
   const body = res.body.pipeThrough(
@@ -4316,6 +4429,11 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
         rest += dec.decode()
         if (rest) event(rest)
         flush()
+        if (!emittedRealPrompt) {
+          const u = nonZeroWbUsage({ completion_tokens: lastRealCompletion }, lastRealPrompt || promptEstimate || 1, outputChars)
+          queue.push("data: " + JSON.stringify({ object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), choices: [], usage: u }))
+          emittedRealPrompt = true
+        }
         pump()
         ctl = null
         // the reply is whole: what it carried is kept for the next turn
@@ -7121,7 +7239,16 @@ function configModels(site) {
   }]))
 }
 
+function staticContextFor(site, id) {
+  const rows = Array.isArray(site?.models) ? site.models : []
+  const key = String(id ?? "")
+  const row = rows.find((r) => r?.[0] === key) || rows.find((r) => String(r?.[0] ?? "").toLowerCase() === key.toLowerCase())
+  const n = Number(row?.[2])
+  return Number.isFinite(n) && n > 0 ? n : 200000
+}
+
 function modelOf(site, provider, m) {
+  const context = Number(m.context) > 0 ? Number(m.context) : staticContextFor(site, m.id)
   return {
     id: m.id,
     providerID: provider.id,
@@ -7131,7 +7258,7 @@ function modelOf(site, provider, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: m.context ?? 0, output: m.output ?? 0 },
+    limit: { context, output: m.output ?? 0 },
     capabilities: {
       temperature: true,
       reasoning: !!m.efforts?.length,
@@ -8585,19 +8712,37 @@ function makePlugin(site) {
             // written (plugins#461)
             let chat, changed, names
             ;({ body, chat, changed, names } = prepared(body, native))
+            const promptEstimate = Math.max(1, estTokens(chatPromptText(chat)))
+            const chatStreamOpt = () => ({ stream: !(chat && chat.stream === false) })
             if (native) names = {}
             if (dshOff() && hideDsh(chat)) changed = true
             // the switch is checked before anything is sent: a model not
             // free, or one whose price can't be read, never reaches
             // WorkBuddy. The model is read off the chat parsed above; a body
             // prepared leaves unread (bytes on Messages) is read for it.
+            // Bounded pre-chat list reads: never let a slow /v3/config hold first token past 1500ms.
+            const PRE_CHAT_LIST_TIMEOUT_MS = 1500
+            const withinPreChat = (promise, fallback) => {
+              const p = Promise.resolve(promise).catch(() => undefined)
+              let timer = null
+              const t = new Promise((resolve) => {
+                timer = setTimeout(() => resolve({ timedOut: true, value: undefined }), PRE_CHAT_LIST_TIMEOUT_MS)
+                timer.unref?.()
+              })
+              return Promise.race([p.then((value) => ({ timedOut: false, value })), t]).finally(() => { if (timer) clearTimeout(timer) })
+                .then((r) => ({ timedOut: r.timedOut, value: r.timedOut || r.value === undefined ? fallback : r.value }))
+            }
             if (freeOnly()) {
               const model = (chat ?? chatOf(typeof body === "string" ? body : bodyString(body)))?.model
+              const cachedList = lists.get(listKey(a))?.list ?? null
               let list
               try {
-                list = await listed(a)
+                const r = await withinPreChat(listed(a), cachedList)
+                if (r.timedOut && !r.value) return notFree(site, model, "model list read timed out and no cached list is available")
+                list = r.value || cachedList || []
               } catch (e) {
-                return notFree(site, model, e?.message ?? String(e))
+                if (cachedList) list = cachedList
+                else return notFree(site, model, e?.message ?? String(e))
               }
               if (!list.some((m) => m.id === model && m.free)) return notFree(site, model)
             }
@@ -8605,14 +8750,18 @@ function makePlugin(site) {
             // as WorkBuddy's client asks it (withDefaultEffort); with no
             // list to read (effortList) the chat goes as it came
             const completion = !native && isCompletion(req ? req.url : input, chat)
-            if (completion && chat && !namesEffort(chat) && withDefaultEffort(chat, await effortList(a))) changed = true
+            if (completion && chat && !namesEffort(chat)) {
+              const cachedList = lists.get(listKey(a))?.list ?? null
+              const r = await withinPreChat(effortList(a), cachedList)
+              if (withDefaultEffort(chat, r.value || cachedList || null)) changed = true
+            }
             // the signatures earlier replies of this conversation carried go
             // back on their turns (extraFieldsOn), as WorkBuddy's client
             // sends them; the reply's own are kept for the next (extraTap)
             const extraConv = completion && chat ? extraConversation(chat, session) : ""
             const signedWith = extraConv ? extraFieldsOn(chat, extraScope(site, a, chat.model, extraConv)) : 0
             if (signedWith) changed = true
-            chatHeaders(site, headers, chat?.model)
+            chatHeaders(site, headers, chat?.model, chatStreamOpt())
             let who = scopeOf(a)
             let ids = attendChat(headers, chat, session, who)
             // the growth event WorkBuddy AI's client sends with a chat (#691),
@@ -8710,7 +8859,7 @@ function makePlugin(site) {
                 renewed = true
                 a = newer
                 sign(site, a, headers)
-                chatHeaders(site, headers, model)
+                chatHeaders(site, headers, model, { ...chatStreamOpt(), retryCount: 1 })
                 ids = reattend(headers, ids, who, (who = scopeOf(a)))
                 const again = await post(b)
                 if (again.ok) accepted(site, a, "a chat")
@@ -8723,7 +8872,7 @@ function makePlugin(site) {
               renewed = true
               a = r.a
               sign(site, a, headers)
-              chatHeaders(site, headers, model)
+              chatHeaders(site, headers, model, { ...chatStreamOpt(), retryCount: 1 })
               ids = reattend(headers, ids, who, (who = scopeOf(a)))
               const again = await post(b)
               if (again.ok) accepted(site, a, "a chat")
@@ -8842,7 +8991,7 @@ function makePlugin(site) {
               const d = await unechoed(r)
               return unsaid(offered ? await undsml(d, site) : d)
             }
-            const told = native ? res : coalesced(await extraKept(await relayed(), keptFor), FLUSH_MS, extraTap(keptFor))
+            const told = native ? res : await ensureJsonUsageNonZero(coalesced(await extraKept(await relayed(), keptFor), FLUSH_MS, extraTap(keptFor), promptEstimate), promptEstimate)
             // the ids are the ones the chat went with, after any renewal
             const conv = headers.get("X-Conversation-ID") ?? ""
             const t = step && conv ? { ...step, conv, turn: headers.get("X-Conversation-Request-ID") ?? "", message: headers.get("X-Conversation-Message-ID") ?? "" } : null
@@ -9362,4 +9511,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { wavPcm, heardLive, heardText, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, AI_ESTIMATE, aiWindows, aiEstimateOption, routedWindowOf, idleWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }
+export const _internal = { chatHeaders, estTokens, nonZeroWbUsage, ensureJsonUsageNonZero, usageFilled, staticContextFor, FLUSH_MS, wavPcm, heardLive, heardText, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, AI_ESTIMATE, aiWindows, aiEstimateOption, routedWindowOf, idleWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }
