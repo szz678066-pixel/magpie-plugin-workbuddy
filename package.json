@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-workbuddy",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "OpenCode provider plugins for WorkBuddy's plans: WorkBuddy (CodeBuddy, copilot.tencent.com) and WorkBuddy AI (www.workbuddy.ai)",
   "type": "module",
   "main": "./chrome-entry.mjs",
