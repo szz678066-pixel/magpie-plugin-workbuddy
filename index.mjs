@@ -3081,13 +3081,19 @@ const reportSession = randomBytes(16).toString("hex")
 // machineOf is a stable id for this computer, as the client sends one: a
 // hash, so neither the host's name nor the user's is sent.
 let machine
-function machineOf() {
-  if (machine) return machine
+function machineOf(uid) {
+  // per-account machine id: every account on one machine used to share this hash, which makes two accounts
+  // look like one computer to the vendor. One account keeps one id for life; two accounts never share it.
+  const key = String(uid || "")
+  machine = machine || new Map()
+  if (machine.has(key)) return machine.get(key)
   let user = ""
   try {
     user = userInfo().username
   } catch {}
-  return (machine = createHash("sha256").update(`magpie-workbuddy|${hostname()}|${user}`).digest("hex"))
+  const id = createHash("sha256").update(`magpie-workbuddy|${hostname()}|${user}|${key}`).digest("hex")
+  machine.set(key, id)
+  return id
 }
 
 // reportBase is the fields every event carries (the capture's common set).
@@ -3111,7 +3117,7 @@ function reportBase(site, a, code) {
     ideName: "WorkBuddy",
     ideType: "WorkBuddy",
     ideVersion: appOf(site),
-    machineId: machineOf(),
+    machineId: machineOf(a && a.uid),
     sessionId: reportSession,
     extName: "workbuddy-desktop",
     extVersion: appOf(site),
